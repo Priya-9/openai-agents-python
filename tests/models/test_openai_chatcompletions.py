@@ -334,6 +334,82 @@ async def test_runner_replays_checkpoint_assistant_text() -> None:
     assert round_trip == in_memory
 
 
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_auto_previous_response_id_replays_tool_call_history(streamed: bool) -> None:
+    # Chat Completions keeps no server-side history, so the follow-up request must carry the turn.
+    requests: list[dict[str, Any]] = []
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": json.dumps({"key": "order-7"})},
+    }
+
+    @function_tool
+    def lookup(key: str) -> str:
+        """Look up a record by key."""
+        return f"record for {key}"
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        first = len(requests) == 1
+        if not body.get("stream"):
+            completion = _minimal_chat_completion("Done.").model_dump()
+            if first:
+                completion["choices"][0]["message"] = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [tool_call],
+                }
+                completion["choices"][0]["finish_reason"] = "tool_calls"
+            return httpx2.Response(200, json=completion)
+
+        delta: dict[str, Any] = (
+            {"role": "assistant", "tool_calls": [{"index": 0, **tool_call}]}
+            if first
+            else {"role": "assistant", "content": "Done."}
+        )
+        finish_reason = "tool_calls" if first else "stop"
+        chunks = [
+            {"choices": [{"index": 0, "delta": delta}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]},
+        ]
+        data = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=data + "data: [DONE]\n\n"
+        )
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("fake", client), tools=[lookup])
+        config = RunConfig(tracing_disabled=True)
+        if streamed:
+            streamed_result = Runner.run_streamed(
+                agent, "Find order-7.", run_config=config, auto_previous_response_id=True
+            )
+            async for _ in streamed_result.stream_events():
+                pass
+            final_output = streamed_result.final_output
+        else:
+            result = await Runner.run(
+                agent, "Find order-7.", run_config=config, auto_previous_response_id=True
+            )
+            final_output = result.final_output
+
+    assert final_output == "Done."
+    assert len(requests) == 2
+    follow_up = requests[1]["messages"]
+    assert [message["role"] for message in follow_up] == ["user", "assistant", "tool"]
+    assert follow_up[0]["content"] == "Find order-7."
+    assert follow_up[1]["tool_calls"][0]["id"] == "call_1"
+    assert follow_up[2]["tool_call_id"] == "call_1"
+    assert follow_up[2]["content"] == "record for order-7"
+
+
 async def _run_chat_completions_model_with_custom_base_url(
     model_settings: ModelSettings | dict[str, Any] | None = None,
     tools: list[Tool] | None = None,
